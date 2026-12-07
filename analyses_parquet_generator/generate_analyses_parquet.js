@@ -4,7 +4,9 @@
  * un captage, à partir des fichiers « Résultats du contrôle sanitaire de
  * l'eau du robinet » (data.gouv.fr), enrichie avec les référentiels métier.
  * Produit aussi, à côté, `analyses_robinet_par_date.parquet` : une ligne par installation
- * et par date de prélèvement, avec ses indicateurs de dépassement.
+ * et par date de prélèvement, avec ses indicateurs de dépassement, et
+ * `resultats_calcul.parquet` : les données d'entrée du moteur d'estimation de
+ * Viz'eau (une ligne par résultat, codes bruts, sans filtre).
  *
  * Sources (dans le sous-dossier `sources/` du dossier de travail) :
  *   - CAP_PLV_<période>.txt|csv   prélèvements sur captages (1 ligne / prélèvement)
@@ -23,10 +25,10 @@
  * enrichissements par paramètre sont calculés en JS (`referentiels.js`) puis
  * joints par DuckDB, qui gère seul les fichiers plus gros que la mémoire.
  *
- * Usage : node --env-file-if-exists=.env generate_analyses_parquet.js [dossier_travail] [sortie.parquet]
- *         (par défaut : data/analyses/ à la racine du dépôt et <dossier_travail>/analyses_robinet.parquet ;
- *         analyses_robinet_par_date.parquet est écrit dans le même dossier que la sortie ;
- *         les sources sont toujours lues dans <dossier_travail>/sources/)
+ * Usage : node --env-file-if-exists=.env generate_analyses_parquet.js [dossier_travail] [dossier_sortie]
+ *         (par défaut : data/analyses/ à la racine du dépôt et <dossier_travail>/sortie_<AAAA-MM-JJ>/,
+ *         daté du jour de la génération ; les trois fichiers sont écrits dans le dossier de sortie,
+ *         remplacés s'il existe déjà ; les sources sont toujours lues dans <dossier_travail>/sources/)
  *
  * Variables d'environnement (requises seulement si un référentiel manque) :
  *   S3_BUCKET      Bucket des référentiels
@@ -39,7 +41,7 @@
 
 import { DuckDBInstance } from '@duckdb/node-api'
 import { existsSync } from 'fs'
-import { mkdtemp, open, readdir, readFile, rm, writeFile } from 'fs/promises'
+import { mkdir, mkdtemp, open, readdir, readFile, rm, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { dirname, join, resolve } from 'path'
 import { fileURLToPath } from 'url'
@@ -48,8 +50,12 @@ import { buildKeyValueMap, buildParametresEnrichis } from './referentiels.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const WORK_DIR = resolve(process.argv[2] ?? dataPath('analyses'))
-const OUTPUT = resolve(process.argv[3] ?? join(WORK_DIR, 'analyses_robinet.parquet'))
-const OUTPUT_PAR_DATE = join(dirname(OUTPUT), 'analyses_robinet_par_date.parquet')
+// Une génération par jour : le dossier de sortie porte la date locale du jour.
+const AUJOURDHUI = new Date().toLocaleDateString('sv-SE') // AAAA-MM-JJ
+const OUTPUT_DIR = resolve(process.argv[3] ?? join(WORK_DIR, `sortie_${AUJOURDHUI}`))
+const OUTPUT = join(OUTPUT_DIR, 'analyses_robinet.parquet')
+const OUTPUT_PAR_DATE = join(OUTPUT_DIR, 'analyses_robinet_par_date.parquet')
+const OUTPUT_CALCUL = join(OUTPUT_DIR, 'resultats_calcul.parquet')
 const SOURCES_DIR = join(WORK_DIR, 'sources')
 const input = (name) => join(WORK_DIR, name)
 const SEUILS_PAR_PARAMETRE = join(__dirname, 'seuils_qualite_par_parametre.csv')
@@ -126,7 +132,9 @@ const S3_REGION = process.env.S3_REGION || 'fr-par'
 const S3_ENDPOINT = process.env.S3_ENDPOINT || 's3.fr-par.scw.cloud'
 const s3src = (name) => `s3://${S3_BUCKET}/${S3_PREFIX ? `${S3_PREFIX}/${name}` : name}`
 
-console.log('═══ Génération de analyses_robinet.parquet et analyses_robinet_par_date.parquet ═══\n')
+console.log(
+  '═══ Génération de analyses_robinet.parquet, analyses_robinet_par_date.parquet et resultats_calcul.parquet ═══\n'
+)
 
 const aTelecharger = REFERENTIELS.filter((name) => !existsSync(input(name)))
 for (const name of REFERENTIELS.filter((n) => !aTelecharger.includes(n))) {
@@ -189,6 +197,8 @@ const readCsv = async (file, options = REF_OPTIONS) => {
 
 // ─── DuckDB ──────────────────────────────────────────────────────────────────
 
+await mkdir(OUTPUT_DIR, { recursive: true })
+
 // Base temporaire sur disque : les tables intermédiaires (notamment RES, qui
 // peut dépasser plusieurs Go) ne sont pas limitées par la mémoire disponible.
 const workDir = await mkdtemp(join(tmpdir(), 'analyses-parquet-'))
@@ -224,6 +234,12 @@ try {
     dateprel: 'dateprel',
     heure_prelevement: 'heureprel',
     code_brgm: 'codebrgm',
+    // Colonnes lues seulement pour resultats_calcul.parquet.
+    type_installation: 'codetypeinstallation',
+    finalite: 'finaliteprel',
+    type_eau: 'cdtypeeau',
+    representativite: 'representativite',
+    dmajplv: 'dmajplv',
   }
 
   const RES_COLUMNS = {
@@ -232,6 +248,13 @@ try {
     resultat: 'rqana',
     rsana: 'rsana',
     code_unite: 'cdunitereferencesiseeaux',
+    // Colonnes lues seulement pour resultats_calcul.parquet.
+    code_analyse: 'cdanalyse',
+    lieu_analyse: 'insituana',
+    code_parametre_sise: 'cdparametresiseeaux',
+    signe: 'rssigne',
+    code_unite_sandre: 'cdunitereference',
+    fraction: 'cdfractionanalyse',
   }
 
   async function loadSource(table, columns, files) {
@@ -522,12 +545,64 @@ try {
   `)
   console.log(`  Fichier écrit : ${OUTPUT_PAR_DATE} (${Date.now() - t}ms)`)
 
+  // ─── Données du moteur d'estimation ────────────────────────────────────────
+  //
+  // `resultats_calcul.parquet` : une ligne par résultat, avec les colonnes de
+  // son prélèvement, pour le moteur d'estimation P1/P2/P3 de Viz'eau. Les
+  // prélèvements sont dédoublonnés (voir plus haut) mais pas filtrés :
+  // finalité, type d'eau, représentativité, type d'installation et période
+  // sont des options de la méthode, appliquées par le moteur. Les codes sont
+  // gardés bruts, sans interprétation : le signe tel que publié (NULL pour une
+  // valeur quantifiée), le code SISE-Eaux du paramètre, qui identifie les
+  // paramètres de la méthode (des paramètres distincts partagent un code
+  // Sandre), et le code Sandre de l'unité. Les résultats mesurés plusieurs fois
+  // sur un prélèvement (sur le terrain et au laboratoire, par exemple) sont
+  // tous gardés, avec leur code d'analyse et leur lieu d'analyse.
+  //
+  // La limite de quantification n'est pas publiée en tant que telle : elle est
+  // lue dans le résultat brut d'un résultat de signe `<` (`<0,005` → 0.005).
+
+  t = Date.now()
+  await run(`
+    COPY (
+      SELECT
+        'controle_sanitaire'                           AS base,
+        'eaurob-' || p.periode                         AS source,
+        p.referenceprel                                AS code_prelevement,
+        p.code_installation,
+        p.type_installation,
+        TRY_CAST(p.dateprel AS DATE)                   AS date_prelevement,
+        p.finalite,
+        p.type_eau,
+        p.representativite,
+        TRY_CAST(p.dmajplv AS DATE)                    AS date_maj_prelevement,
+        r.code_analyse,
+        r.lieu_analyse,
+        r.code_parametre_sise                          AS code_parametre,
+        r.cdparametre                                  AS code_parametre_sandre,
+        r.resultat,
+        r.signe,
+        num(r.rsana)                                   AS valeur,
+        CASE WHEN r.signe = '<'
+          THEN num(regexp_extract(r.resultat, '^<\\s*([0-9]*[.,]?[0-9]+)', 1))
+        END                                            AS limite_quantification,
+        r.code_unite_sandre                            AS code_unite,
+        r.code_unite                                   AS unite,
+        r.fraction
+      FROM plv p
+      JOIN res r USING (periode, referenceprel)
+      ORDER BY code_installation, date_prelevement, code_prelevement, code_parametre, code_analyse
+    ) TO ${sqlString(OUTPUT_CALCUL)} (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE ${ROW_GROUP_SIZE})
+  `)
+  console.log(`  Fichier écrit : ${OUTPUT_CALCUL} (${Date.now() - t}ms)`)
+
   // ─── Contrôles ─────────────────────────────────────────────────────────────
 
   // Valeurs présentes dans la source mais non convertibles : signalées plutôt
   // que silencieusement remplacées par NULL.
   const CONVERSIONS = [
     ['date_prelevement', 'plv', 'dateprel', 'TRY_CAST(dateprel AS DATE)'],
+    ['date_maj_prelevement', 'plv', 'dmajplv', 'TRY_CAST(dmajplv AS DATE)'],
     ['code_parametre', 'res', 'cdparametre', 'num(cdparametre)'],
     ['resultat_traduction', 'res', 'rsana', 'num(rsana)'],
   ]
@@ -634,6 +709,43 @@ try {
   } else {
     console.log(`  ✓ Agrégats identiques au calcul de Viz'eau sur le fichier brut`)
   }
+
+  // resultats_calcul.parquet : volumes, et contrôles de ce que le moteur
+  // suppose (un prélèvement = une installation et une date).
+  const [statsCalcul] = await q(`
+    SELECT
+      COUNT(*)                                            AS resultats,
+      COUNT(DISTINCT code_prelevement)                    AS prelevements,
+      COUNT(DISTINCT code_installation)                   AS installations,
+      COUNT(code_parametre)                               AS avec_code_parametre,
+      COUNT_IF(signe = '<')                               AS non_quantifies,
+      COUNT_IF(signe = '<' AND limite_quantification IS NULL) AS non_quantifies_sans_lq
+    FROM read_parquet(${sqlString(OUTPUT_CALCUL)})
+  `)
+  console.log('\n═══ resultats_calcul.parquet ═══')
+  console.log(statsCalcul)
+
+  const [incoherences] = await q(`
+    SELECT COUNT(*) AS prelevements_incoherents FROM (
+      SELECT code_prelevement FROM read_parquet(${sqlString(OUTPUT_CALCUL)})
+      GROUP BY 1 HAVING COUNT(DISTINCT (code_installation, date_prelevement)) > 1
+    )
+  `)
+  if (Number(incoherences.prelevements_incoherents) > 0) {
+    console.warn(`  ⚠️ ${incoherences.prelevements_incoherents} prélèvement(s) sur plusieurs installations ou dates`)
+  } else {
+    console.log(`  ✓ Chaque prélèvement porte une seule installation et une seule date`)
+  }
+
+  // Information, pas une erreur : ces résultats sont tous gardés (voir plus
+  // haut), le moteur ou une prochaine version du générateur choisira.
+  const [mesuresMultiples] = await q(`
+    SELECT COUNT(*) AS couples FROM (
+      SELECT code_prelevement, code_parametre FROM read_parquet(${sqlString(OUTPUT_CALCUL)})
+      GROUP BY ALL HAVING COUNT(*) > 1
+    )
+  `)
+  console.log(`  ${mesuresMultiples.couples} couple(s) prélèvement × paramètre avec plusieurs résultats (gardés)`)
 } finally {
   conn.closeSync()
   instance.closeSync()

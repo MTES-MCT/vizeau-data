@@ -1,28 +1,28 @@
-# Génération de `analyses_robinet.parquet` et `analyses_robinet_par_date.parquet`
+# Génération de `analyses_robinet.parquet`, `analyses_robinet_par_date.parquet` et `resultats_calcul.parquet`
 
-Script Node.js/DuckDB qui produit **une ligne par résultat d'analyse réalisée sur un captage**, à partir des fichiers _« Résultats du contrôle sanitaire de l'eau du robinet »_ publiés sur data.gouv.fr, enrichie avec les référentiels métier : libellé du paramètre, limite et référence de qualité (texte et seuils numériques), indicateurs de dépassement, captage prioritaire. Il produit aussi `analyses_robinet_par_date.parquet`, **une ligne par installation et par date de prélèvement**, qui dit si la date est en dépassement.
+Script Node.js/DuckDB qui produit **une ligne par résultat d'analyse réalisée sur un captage**, à partir des fichiers _« Résultats du contrôle sanitaire de l'eau du robinet »_ publiés sur data.gouv.fr, enrichie avec les référentiels métier : libellé du paramètre, limite et référence de qualité (texte et seuils numériques), indicateurs de dépassement, captage prioritaire. Il produit aussi `analyses_robinet_par_date.parquet`, **une ligne par installation et par date de prélèvement**, qui dit si la date est en dépassement. Enfin, il produit `resultats_calcul.parquet`, les données d'entrée du moteur d'estimation P1/P2/P3 de Viz'eau : une ligne par résultat, avec les codes bruts du contrôle sanitaire et sans filtre.
 
 ## Fonctionnement
 
-```
-S3 aac-workfiles/Fichiers_pour_analyses ──► référentiels absents téléchargés dans data/analyses/
-
-sources/CAP_PLV_<période> ───────┐
-  (prélèvements)                  ├─ jointure referenceprel ───┐
-sources/CAP_RES_<période> ───────┘   (par période)             │
-  (résultats)                                                  │
-                                                               │
-seuils_qualite_par_parametre.csv ──┐ (versionné)               │
-parametres.json ───────────────────┤                           │
-substances_par_fonction.csv ───────┼─► enrichissement par ─────┼──► analyses_robinet.parquet
-limite_qualite.csv ────────────────┤   code_parametre (JS)     │      (via la table
-reference_qualite.csv ─────────────┘   + seuils numériques     │       temporaire `analyses`,
-                                                               │       avec dep_regl / dep_alerte)
-captages_prioritaires.csv ──┬─► captage_prioritaire ───────────┤
-ref_cap_25avril2025.xlsx ───┘   (installation → code BSS)      │
-                                                               └──► analyses_robinet_par_date.parquet
-                                                                      (1 ligne / installation × date,
-                                                                       BOOL_OR des indicateurs)
+```mermaid
+flowchart LR
+  S3[(S3 aac-workfiles/<br/>Fichiers_pour_analyses)] -. référentiels absents .-> REF
+  PLV[sources/CAP_PLV_période<br/>prélèvements] --> J[jointure referenceprel<br/>par période,<br/>dédoublonnage]
+  RES[sources/CAP_RES_période<br/>résultats] --> J
+  subgraph REF[référentiels]
+    SEUILS[seuils_qualite_par_parametre.csv<br/>versionné]
+    PARAM[parametres.json, substances_par_fonction.csv,<br/>limite_qualite.csv, reference_qualite.csv]
+    PRIO[captages_prioritaires.csv,<br/>ref_cap_25avril2025.xlsx]
+  end
+  SEUILS --> ENR[enrichissement par<br/>code_parametre JS<br/>+ seuils numériques]
+  PARAM --> ENR
+  PRIO --> CP[captage_prioritaire<br/>installation → code BSS]
+  J --> A[table analyses<br/>dep_regl / dep_alerte]
+  ENR --> A
+  CP --> A
+  A --> F1[analyses_robinet.parquet]
+  A --> F2[analyses_robinet_par_date.parquet<br/>1 ligne / installation × date]
+  J --> F3[resultats_calcul.parquet<br/>codes bruts, sans filtre]
 ```
 
 1. **Téléchargement** : les référentiels absents du dossier de travail (`data/analyses/`) sont téléchargés depuis S3, à l'identique. Ceux déjà présents sont réutilisés ; il suffit de les supprimer pour forcer leur mise à jour.
@@ -31,7 +31,8 @@ ref_cap_25avril2025.xlsx ───┘   (installation → code BSS)      │
 4. **Enrichissement des paramètres** : libellé, limite et référence de qualité ne dépendent que du code paramètre. Ils sont calculés une fois par paramètre en JS (`referentiels.js`), avec les seuils numériques extraits de la limite et de la référence, puis joints aux analyses.
 5. **Assemblage** : PLV et RES sont joints sur `referenceprel` au sein d'une même période, les indicateurs de dépassement sont calculés, et le résultat est matérialisé dans une table `analyses` de la base temporaire. Cette table est ensuite écrite en Parquet (ZSTD), trié par installation puis par date de prélèvement, en row groups d'un million de lignes. Ce tri permet aux lecteurs d'écarter, grâce aux min/max de chaque row group, les données des autres installations : une installation tient dans un ou deux row groups.
 6. **Agrégats par date** : la même table `analyses` est regroupée par installation et date de prélèvement pour écrire `analyses_robinet_par_date.parquet`, à côté du fichier brut.
-7. **Contrôles** : les valeurs présentes dans la source mais non convertibles (date, nombre) sont signalées avec des exemples, puis un résumé des taux de remplissage est affiché, ainsi que le découpage du fichier : nombre de row groups et nombre moyen de row groups couverts par une installation (proche de 1 si le tri est respecté). Enfin, les indicateurs de dépassement sont recalculés avec les expressions de Viz'eau (`SQL_DEP_REGL` / `SQL_DEP_ALERTE`) et comparés aux colonnes `dep_regl` / `dep_alerte` : un avertissement est affiché en cas d'écart. Les agrégats d'`analyses_robinet_par_date.parquet` sont de même comparés à la CTE `date_flags` de Viz'eau, recalculée sur le fichier brut.
+7. **Données du moteur d'estimation** : les prélèvements et résultats dédoublonnés sont écrits, sans enrichissement ni filtre, dans `resultats_calcul.parquet`, trié par installation, date et prélèvement.
+8. **Contrôles** : les valeurs présentes dans la source mais non convertibles (date, nombre) sont signalées avec des exemples, puis un résumé des taux de remplissage est affiché, ainsi que le découpage du fichier : nombre de row groups et nombre moyen de row groups couverts par une installation (proche de 1 si le tri est respecté). Enfin, les indicateurs de dépassement sont recalculés avec les expressions de Viz'eau (`SQL_DEP_REGL` / `SQL_DEP_ALERTE`) et comparés aux colonnes `dep_regl` / `dep_alerte` : un avertissement est affiché en cas d'écart. Les agrégats d'`analyses_robinet_par_date.parquet` sont de même comparés à la CTE `date_flags` de Viz'eau, recalculée sur le fichier brut.
 
 DuckDB travaille dans une base temporaire sur disque et peut déborder sur disque : la taille des fichiers sources n'est pas limitée par la mémoire disponible.
 
@@ -69,9 +70,13 @@ Le script travaille dans le dossier `data/analyses/`, à la racine du dépôt (n
 data/analyses/
 ├── sources/                            CAP_PLV_* / CAP_RES_*, à déposer (voir Sources)
 ├── parametres.json, *.csv, ...         référentiels, téléchargés depuis S3 s'ils manquent
-├── analyses_robinet.parquet            fichier produit
-└── analyses_robinet_par_date.parquet   agrégats par installation et par date
+└── sortie_<AAAA-MM-JJ>/                fichiers produits, un dossier par jour de génération
+    ├── analyses_robinet.parquet
+    ├── analyses_robinet_par_date.parquet   agrégats par installation et par date
+    └── resultats_calcul.parquet            données du moteur d'estimation
 ```
+
+Le dossier de sortie porte la date locale de la génération : chaque génération garde ses fichiers à côté des précédentes. Une nouvelle génération le même jour remplace les fichiers du dossier du jour. Les anciens dossiers ne sont jamais supprimés.
 
 Une fois les fichiers `CAP_*` déposés dans `data/analyses/sources/`, il suffit de lancer :
 
@@ -81,25 +86,25 @@ npm start
 
 Tous les fichiers `CAP_PLV_*` / `CAP_RES_*` de `data/analyses/sources/` sont traités, quelle que soit la période qu'ils couvrent.
 
-Pour travailler sur un autre jeu de données (tests, par exemple), on peut passer un autre dossier de travail, organisé de la même façon (sources dans son sous-dossier `sources/`), et éventuellement un autre fichier de sortie :
+Pour travailler sur un autre jeu de données (tests, par exemple), on peut passer un autre dossier de travail, organisé de la même façon (sources dans son sous-dossier `sources/`), et éventuellement un autre dossier de sortie :
 
 ```bash
-node --env-file-if-exists=.env generate_analyses_parquet.js <dossier_travail> [sortie.parquet]
+node --env-file-if-exists=.env generate_analyses_parquet.js <dossier_travail> [dossier_sortie]
 ```
 
-La sortie par défaut est `<dossier_travail>/analyses_robinet.parquet`. `analyses_robinet_par_date.parquet` est toujours écrit dans le même dossier que la sortie.
+Le dossier de sortie par défaut est `<dossier_travail>/sortie_<AAAA-MM-JJ>/`. Il est créé s'il n'existe pas.
 
 ### Génération du fichier complet
 
-Le fichier publié couvre tout l'historique : archives annuelles `eaurob-2017.zip` à `eaurob-2025.zip`, puis archives mensuelles de l'année en cours (`eaurob-202601.zip`…).
+Le fichier publié couvre tout l'historique : archives annuelles `eaurob-2016.zip` à `eaurob-2025.zip` (`eaurob-2023.zip` a été republiée le 20 novembre 2026 : retélécharger les archives dont la date de mise à jour sur data.gouv.fr est plus récente que la copie locale), puis archives mensuelles de l'année en cours (`eaurob-202601.zip`…).
 
 1. Télécharger les archives depuis data.gouv.fr (voir Sources) et en extraire uniquement les fichiers `CAP_*` dans `data/analyses/sources/` :
    ```bash
-   unzip -o -j eaurob-2017.zip 'CAP_*' -d ../data/analyses/sources
+   unzip -o -j eaurob-2016.zip 'CAP_*' -d ../data/analyses/sources
    ```
 2. Lancer `npm start`. Les référentiels absents de `data/analyses/` sont téléchargés depuis S3, ce qui demande le `.env`.
 
-Ordre de grandeur (2017 à août 2026) : 9,4 Go de sources, 35 secondes, 50,2 millions de lignes, 27 728 installations, 51 row groups, 48 Mo. Un prélèvement republié dans une archive annuelle et dans une archive mensuelle n'est gardé qu'une fois (13 556 prélèvements dans ce cas).
+Ordre de grandeur (2016 à août 2026) : 10,3 Go de sources, moins de 2 minutes, 285 580 prélèvements, 55,6 millions de lignes, 28 137 installations, 56 row groups ; 56 Mo pour `analyses_robinet.parquet`, 74 Mo pour `resultats_calcul.parquet`. Un prélèvement republié dans une archive annuelle et dans une archive mensuelle n'est gardé qu'une fois (13 648 prélèvements dans ce cas).
 
 ```bash
 npm test   # tests unitaires des règles d'enrichissement (referentiels.js)
@@ -129,7 +134,7 @@ Les fichiers `CAP_*` sont lus dans `data/analyses/sources/`, les référentiels 
 
 ## Fichiers produits
 
-Les deux fichiers viennent de la même exécution et doivent être publiés ensemble. Viz'eau doit ensuite être redémarré : ses caches de métadonnées ne détectent pas le remplacement d'un fichier.
+Les fichiers sont écrits dans `sortie_<AAAA-MM-JJ>/` (voir Utilisation). `analyses_robinet.parquet` et `analyses_robinet_par_date.parquet` viennent de la même exécution et doivent être publiés ensemble, depuis le même dossier. Viz'eau doit ensuite être redémarré : ses caches de métadonnées ne détectent pas le remplacement d'un fichier.
 
 ### `analyses_robinet.parquet`
 
@@ -172,6 +177,40 @@ Une ligne par installation et par date de prélèvement (une « analyse » au se
 | `dep_alerte`        | BOOLEAN | `BOOL_OR(dep_alerte)` : au moins une mesure de la date en dépassement d'alerte |
 
 Les deux indicateurs ne valent jamais `NULL`. Ils sont indépendants : une date peut être en dépassement réglementaire et d'alerte. La règle « une telle date compte en réglementaire » est appliquée par Viz'eau à la lecture (`dep_alerte AND NOT dep_regl` pour l'alerte seule).
+
+### `resultats_calcul.parquet`
+
+Données d'entrée du moteur d'estimation P1/P2/P3 de Viz'eau (chantier 1, issue MTES-MCT/vizeau#601) : **une ligne par résultat d'analyse**, avec les colonnes de son prélèvement, triée par `code_installation`, `date_prelevement`, `code_prelevement`, `code_parametre`. Il n'est pas encore lu par Viz'eau.
+
+- **Dédoublonné, pas filtré.** Un prélèvement publié dans plusieurs archives n'est gardé qu'une fois (dans la plus récente). Finalité, type d'eau (dont l'eau distribuée sans désinfection, `S`), représentativité, type d'installation (dont les mélanges, `MCA`) et période sont des options de la méthode : c'est le moteur qui filtre.
+- **Codes bruts.** Les valeurs sont celles du contrôle sanitaire, débarrassées de leurs espaces : aucune interprétation n'est faite ici. Le paramètre est identifié par son code SISE-Eaux, car des paramètres distincts partagent un code Sandre (`CD` et `CDD`, cadmium total et dissous).
+- **Mesures multiples gardées.** Un même paramètre peut avoir plusieurs résultats sur un prélèvement, le plus souvent mesuré sur le terrain et au laboratoire (pH, conductivité) : toutes les lignes sont gardées, distinguées par `code_analyse` et `lieu_analyse`.
+
+| Colonne                 | Type    | Origine                                                                                          |
+| ----------------------- | ------- | ------------------------------------------------------------------------------------------------ |
+| `base`                  | VARCHAR | `controle_sanitaire` (ADES et Naïades viendront plus tard)                                       |
+| `source`                | VARCHAR | Archive d'origine, `eaurob-<période>` (ex. `eaurob-2016`, `eaurob-202608`)                       |
+| `code_prelevement`      | VARCHAR | PLV `referenceprel`                                                                              |
+| `code_installation`     | VARCHAR | PLV `cdreseau`                                                                                   |
+| `type_installation`     | VARCHAR | PLV `codetypeinstallation` : `CAP` (captage), `MCA` (mélange de captages)                        |
+| `date_prelevement`      | DATE    | PLV `dateprel`                                                                                   |
+| `finalite`              | VARCHAR | PLV `finaliteprel` : `CS`, `CD`, `S1` à `S7`, `CV`, `CP`                                          |
+| `type_eau`              | VARCHAR | PLV `cdtypeeau` : `B`, `A1`, `A2`, `A3` (eau brute), `S` (eau distribuée sans désinfection)…     |
+| `representativite`      | VARCHAR | PLV `representativite` : `O`, ou `P` pour quelques dizaines de prélèvements                      |
+| `date_maj_prelevement`  | DATE    | PLV `dmajplv` : dernière mise à jour du prélèvement dans SISE-Eaux                               |
+| `code_analyse`          | VARCHAR | RES `cdanalyse`                                                                                  |
+| `lieu_analyse`          | VARCHAR | RES `insituana` : `L` (laboratoire) ou `T` (terrain)                                             |
+| `code_parametre`        | VARCHAR | RES `cdparametresiseeaux` (code SISE-Eaux, ex. `NO3`, `CDD`, `MTCESA`)                           |
+| `code_parametre_sandre` | VARCHAR | RES `cdparametre`                                                                                |
+| `resultat`              | VARCHAR | RES `rqana` (résultat brut, ex. `<0,005`, `N.D.`, `TRACES`)                                      |
+| `signe`                 | VARCHAR | RES `rssigne` tel que publié : `NULL` pour une valeur quantifiée, `<`, `>`, `N`, `E`, `I`, `P`, `T`, `-` |
+| `valeur`                | DOUBLE  | RES `rsana` (vaut 0 quand le signe est `<`)                                                      |
+| `limite_quantification` | DOUBLE  | Nombre lu dans `resultat` quand le signe est `<` (`<0,005` → 0.005), sinon `NULL`                |
+| `code_unite`            | VARCHAR | RES `cdunitereference` (code Sandre de l'unité, ex. `133` pour µg/L)                             |
+| `unite`                 | VARCHAR | RES `cdunitereferencesiseeaux` (libellé, ex. `µg/L`)                                             |
+| `fraction`              | VARCHAR | RES `cdfractionanalyse`, presque toujours vide : la fraction est portée par le code SISE-Eaux    |
+
+La limite de quantification n'est pas publiée en tant que telle : quand le résultat brut ne contient pas de nombre (`<SEUIL`, par exemple), elle reste `NULL`.
 
 ## Règles d'enrichissement
 

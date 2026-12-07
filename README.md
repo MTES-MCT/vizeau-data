@@ -21,7 +21,7 @@ Outils des **Aires d'Alimentation de Captage (AAC)**, alimentés par une source 
 Génère `captages.parquet`, le fichier de recensement des captages d'eau publique sensibles, à partir de données internes au ministère de la Transition écologique. Les codes des périmètres de protection (PPI, PPR, PPE) de chaque captage sont reconstruits par le `psv_code` des périmètres (PPR, PPE), et par intersection spatiale pour les PPI. Produit aussi `captages_identifiants.parquet`, la table de correspondance entre les codes d'un captage (INS, PSV, ancien et nouveau code BSS), et, à partir de l'export des captages prioritaires, `captages_prioritaires.parquet` (captages prioritaires, lu par `aac/fiches`, comme les codes BSS de `captages_new.parquet`) et `anomalies_prioritaires.csv` (lignes de l'export à corriger). Enfin, `captages_aac.parquet` rattache les captages aux AAC (référentiel AAC du Sandre, export des captages prioritaires, et recroisement géographique pour les AAC qu'aucune de ces tables ne couvre) : `aac/fiches` y lit les installations de chaque AAC.
 ### [`analyses_parquet_generator`](analyses_parquet_generator/README.md)
 
-Script Node.js/DuckDB qui génère `analyses_robinet.parquet` : une ligne par **résultat d'analyse réalisée sur un captage**, à partir des fichiers du contrôle sanitaire de l'eau (data.gouv.fr), enrichie avec le libellé du paramètre, les limites et références de qualité et le statut de captage prioritaire.
+Script Node.js/DuckDB qui génère `analyses_robinet.parquet` : une ligne par **résultat d'analyse réalisée sur un captage**, à partir des fichiers du contrôle sanitaire de l'eau (data.gouv.fr), enrichie avec le libellé du paramètre, les limites et références de qualité et le statut de captage prioritaire. Produit aussi `resultats_calcul.parquet` : les données d'entrée du moteur d'estimation P1/P2/P3 de Viz'eau, dédoublonnées et non filtrées.
 
 ## Enchaînement
 
@@ -37,7 +37,7 @@ data/captages/ppr_hilbert.parquet, ppe_hilbert.parquet ──┘
 
 pmtiles_generator ──► RPG en PMTiles (S3)
 
-analyses_parquet_generator ──► analyses_robinet.parquet
+analyses_parquet_generator ──► analyses_robinet.parquet, resultats_calcul.parquet
 ```
 
 ## Données locales
